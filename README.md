@@ -1,107 +1,121 @@
-# Production LLM Agent Architecture (Open-Source Stack)
+# Swarm — Autonomous Handoff Multi-Agent Architecture
 
-How this was built: the architecture, component choices, and trade-offs are mine — that thinking is written down in the ADRs, which are the point of this repo. The implementation code was written by Claude from that design (AI writes code fast; deciding what to build and why is the part that still needs a human).
+An open-source reference architecture for a production-minded multi-agent system using the **Swarm / Autonomous Handoff** pattern.
 
-A small but production-style LLM agent stack — single agent today, with the
-boundaries already drawn for multi-agent (see Scaling path).
-
-> **How this was built:** the architecture, component choices, and trade-offs
-> are mine — that thinking is written down in the [ADRs](docs/adr/), which are
-> the point of this repo. The implementation code was written by Claude from
-> that design (AI writes code fast; deciding *what* to build and *why* is the
-> part that still needs a human). Every component is the smallest thing that demonstrates the
-production concern it stands for — the value here is the *architecture and
-the decisions*, not the line count.
-
-**Demo app:** a RAG agent that answers questions about this repository's own
-architecture (the ADRs and this README are the corpus).
+The agents share a working context but do not sit behind a central router. Each agent owns its expertise and decides which agent should receive the work next. A bounded LangGraph state machine makes those autonomous handoffs observable and prevents an accidental infinite loop.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph client
-        W[Next.js UI]
-    end
-    subgraph agents
-        A[LangGraph Agent<br/>FastAPI]
-    end
-    subgraph capabilities
-        M[MCP Server<br/>bearer auth]
-        Q[(Qdrant)]
-    end
-    subgraph gateway
-        L[LiteLLM Gateway<br/>keys · budgets · fallbacks]
-    end
-    P[Provider API<br/>Claude]
-    O[Langfuse Cloud<br/>traces · cost]
-
-    W -->|/api/chat proxy| A
-    A -->|MCP streamable HTTP| M
-    M --> Q
-    A -->|OpenAI-compatible| L
-    L --> P
-    A -.->|traces| O
+    browser[Next.js UI] --> proxy[Server-side API proxy]
+    proxy --> swarm[Swarm Runtime\nLangGraph]
+    swarm --> researcher[Researcher]
+    researcher -->|handoff| architect[Architect]
+    architect -->|handoff| coder[Coder]
+    coder -->|handoff| reviewer[Reviewer]
+    reviewer -->|revise| coder
+    reviewer -->|approved| done[Synthesized Build Plan]
+    researcher --> mcp[MCP retrieval]
+    mcp --> qdrant[(Qdrant)]
+    swarm --> gateway[LiteLLM Gateway]
+    gateway --> provider[LLM provider API]
+    swarm -. traces .-> langfuse[Langfuse]
 ```
 
-| Concern | Component | Why this one |
-|---|---|---|
-| UI | Next.js 15 | Server-side proxy route; browser never reaches the agent network |
-| Agent runtime | LangGraph | ReAct agent + checkpointer for session memory |
-| Tooling protocol | MCP | Vector DB exposed as a pluggable capability ([ADR-0003](docs/adr/0003-vector-db-as-mcp-server.md)) |
-| Vector DB | Qdrant | Single container, local embeddings via fastembed ([ADR-0005](docs/adr/0005-local-embeddings-fastembed.md)) |
-| AI gateway | LiteLLM | Credential isolation, virtual keys, cost tracking ([ADR-0002](docs/adr/0002-litellm-over-kong.md)) |
-| Model serving | Provider API | No vLLM — and exactly when we'd add it ([ADR-0001](docs/adr/0001-api-llm-behind-gateway-not-vllm.md)) |
-| Observability | Langfuse Cloud | Full traces without four extra stateful containers ([ADR-0004](docs/adr/0004-langfuse-cloud-over-self-host.md)) |
+The key property is the handoff decision. The runtime records every `from → to` transition and shares the accumulated research, design, implementation plan, and review findings with the next agent.
 
-Design decisions are recorded as [ADRs](docs/adr/) — read those first; they
-are the point of this repo.
+## Example use case
 
-## Security model
+The demo treats a request to build a REST API as a collaborative engineering task:
 
-- **Provider keys exist in exactly one place** — the LiteLLM container. The
-  agent holds a LiteLLM key; the UI holds nothing.
-- **Every internal hop is authenticated**: agent → MCP uses a bearer token;
-  agent → gateway uses a LiteLLM key.
-- **Minimal network exposure**: only the UI (`:3000`) and the gateway
-  (`:4000`, for local inspection) are published; Qdrant, MCP, and the agent
-  are compose-network-internal.
-- **No secrets in the repo** — `.env` from `.env.example`; production swaps
-  this for a secret manager (Secrets Manager / Vault / SOPS).
-- Production hardening documented, not demo-blocking: DB-backed LiteLLM
-  virtual keys with budgets + rate limits, OAuth on the MCP server, TLS.
+| Agent | Owns | Typical handoff |
+| --- | --- | --- |
+| Researcher | requirements, constraints, relevant runbooks | Architect |
+| Architect | API shape, boundaries, data flow, risks | Coder |
+| Coder | implementation plan, modules, tests, edge cases | Reviewer |
+| Reviewer | correctness, security, missing requirements | Coder or finish |
 
-## Quickstart
+The reviewer can hand work back to the coder when the implementation plan has a gap. That loop is intentional: the next agent is chosen from the current result, not from a hard-coded linear pipeline.
+
+## Shared context and handoff contract
+
+Every agent returns the same decision shape:
+
+```json
+{
+  "summary": "The API needs idempotent POST semantics and request tracing.",
+  "artifact": "Add an API contract, persistence boundary, and integration tests.",
+  "handoff_to": "coder",
+  "confidence": 0.88
+}
+```
+
+The runtime appends the decision to shared context and emits a handoff record. `MAX_STEPS` is a runtime guardrail. If an agent keeps handing work around, the graph stops and returns the accumulated context for human review.
+
+## Stack
+
+| Layer | Choice | Responsibility |
+| --- | --- | --- |
+| UI | Next.js | task submission and handoff timeline |
+| Agent runtime | LangGraph + FastAPI | shared state, autonomous routing, guardrails |
+| Agents | role-specific prompts | research, design, coding, review |
+| Retrieval | MCP + Qdrant | runbook and architecture evidence |
+| AI gateway | LiteLLM | model access and policy boundary |
+| Observability | Langfuse | traces, sessions, and handoff metadata |
+
+Model access is behind the gateway so the handoff contract is independent from a particular provider.
+
+## Security boundaries
+
+- The browser calls only the Next.js server-side proxy.
+- The proxy authenticates to the Swarm Runtime with a service token.
+- Agent capabilities are role-scoped by code and prompt; agents do not receive arbitrary tools.
+- The v1 workflow is analysis-only and does not mutate external systems.
+- The graph has a maximum step count and returns uncertainty instead of looping forever.
+- Replace demo bearer tokens with workload identity, JWT validation, or mTLS before production use.
+
+## Run locally
 
 ```bash
-cp .env.example .env   # fill in ANTHROPIC_API_KEY, generate the other secrets
+cp .env.example .env
+# Put a real provider key in .env before submitting a task.
 docker compose up -d --build
-docker compose exec mcp python ingest.py   # index README + ADRs into Qdrant
-open http://localhost:3000
+docker compose exec mcp python ingest.py
 ```
 
-Ask it: *"Why LiteLLM instead of Kong?"* — the agent retrieves the ADR via
-MCP and answers with the source cited.
+Open [http://localhost:3000](http://localhost:3000) and try:
 
-## Repository layout
-
-```
-apps/web/              Next.js UI + server-side proxy route
-services/agent/        LangGraph ReAct agent (FastAPI, MCP client, Langfuse)
-services/mcp-qdrant/   MCP server wrapping Qdrant + ingest script
-gateway/               LiteLLM config (models, master key)
-docs/adr/              Architecture Decision Records
-docker-compose.yml     Full stack, healthchecks, internal-only networking
+```text
+Build a REST API for managing idempotent payment intents with audit logs.
 ```
 
-## Scaling path (documented, intentionally not built)
+The UI shows the handoff timeline and each agent's accumulated artifact. Langfuse traces are enabled when its keys are present.
 
-- **Kubernetes/EKS**: each service is already a stateless container with a
-  healthcheck; compose services map 1:1 to Deployments, Qdrant to a
-  StatefulSet or managed Qdrant Cloud.
-- **Agent state**: swap LangGraph's in-memory checkpointer for the
-  Postgres/Redis saver to scale the agent horizontally.
-- **Self-hosted models**: add a vLLM backend as a LiteLLM `model_list` entry
-  — zero agent changes (ADR-0001).
-- **Multi-agent**: additional agents join as new services consuming the same
-  MCP capabilities and gateway; the boundaries are already drawn for it.
+To run beside another local stack:
+
+```bash
+WEB_PORT=3001 LITELLM_PORT=4001 docker compose up -d --build
+```
+
+## Repository map
+
+```text
+apps/web/              Next.js UI and server-side proxy
+services/swarm/        shared-context agents and handoff graph
+services/mcp-qdrant/   MCP retrieval server and ingestion job
+gateway/               LiteLLM model gateway configuration
+docs/adr/              architecture decision records
+docs/runbooks/         synthetic engineering corpus for the demo
+```
+
+## Production hardening path
+
+1. persist graph checkpoints in a durable store;
+2. add per-agent budgets, timeouts, cancellation, and retry policy;
+3. validate handoff decisions against authorization and allowed transitions;
+4. add evaluation datasets for handoff quality and reviewer-loop behavior;
+5. add PII redaction and policy enforcement before sharing context across agents;
+6. isolate tools and data sources according to their classification.
+
+The decisions behind this repository are recorded in [docs/adr](./docs/adr).
